@@ -167,3 +167,56 @@ def butter_lowpass(lowcut, fs, order=5):
     b, a = sg.butter( order , low, btype='lowpass')
     return b, a
 
+# --- CIC Filter Model from Gemini
+# --- --- Needs testing
+def bit_wrap(val, bits):
+    """Simulates FPGA two's complement integer overflow/wrap-around."""
+    offset = 1 << (bits - 1)
+    mask = (1 << bits) - 1
+    return ((val + offset) & mask) - offset
+
+def simulate_cic_decimator(x, R, K, M, bit_width):
+    """
+    Simulates a CIC Decimator exactly how it acts in an FPGA.
+    x: input array (integers)
+    R: Decimation factor (1250)
+    K: Number of stages (4)
+    M: Differential delay (1)
+    bit_width: Register width (58)
+    """
+    # --- 1. INTEGRATOR STAGES (Runs at 5 MSPS) ---
+    integrators = np.zeros(K, dtype=np.int64)
+    int_out = np.zeros(len(x), dtype=np.int64)
+    
+    for i in range(len(x)):
+        # Cascade the adders
+        integrators[0] = bit_wrap(integrators[0] + x[i], bit_width)
+        for stage in range(1, K):
+            integrators[stage] = bit_wrap(integrators[stage] + integrators[stage-1], bit_width)
+        int_out[i] = integrators[-1]
+        
+    # --- 2. DECIMATION (The Clock Divider) ---
+    # Downsample by slicing the array (takes every R-th sample)
+    decimated = int_out[::R]
+    
+    # --- 3. COMB STAGES (Runs at 4 KSPS) ---
+    # Need registers to hold delayed values
+    combs_delay = np.zeros((K, M), dtype=np.int64)
+    out = np.zeros(len(decimated), dtype=np.int64)
+    
+    for i in range(len(decimated)):
+        current_val = decimated[i]
+        
+        # Cascade the subtractors
+        for stage in range(K):
+            delayed_val = combs_delay[stage, -1]
+            # Shift the delay line
+            combs_delay[stage] = np.roll(combs_delay[stage], 1)
+            combs_delay[stage, 0] = current_val
+            
+            # Subtraction with overflow wrapping
+            current_val = bit_wrap(current_val - delayed_val, bit_width)
+            
+        out[i] = current_val
+        
+    return out
